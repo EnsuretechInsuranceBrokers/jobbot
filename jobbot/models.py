@@ -27,3 +27,4 @@ class Outcome:
     detail: str = ""
     unanswered: list = field(default_factory=list)
     llm_answers: list = field(default_factory=list)   # (question, answer) pairs to audit
+    ai_missed: bool = False  # stopped on a question only because the AI did not reply

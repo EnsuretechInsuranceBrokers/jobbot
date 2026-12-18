@@ -10,6 +10,7 @@ from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
 KEEP_DAYS = 240
 MAX_RETRIES = 3  # how often one stopped form is tried again before it waits for the re-apply window
+AI_MISSED = "ai-missed"  # sig of a form that stopped only because the AI did not reply
 
 
 def _fernet(passphrase):
@@ -95,16 +96,30 @@ class State:
             self.jobs = merge_jobs(self.jobs, data["jobs"])
             self.meta = merge_meta(self.meta, data.get("meta", {}))
 
-    def seen(self, job, reapply_days=0, sig=None):
+    def seen(self, job, reapply_days=0, sig=None, job_sig=None):
         """Has this job (or the same role elsewhere) been handled?
 
         With reapply_days > 0 a job becomes eligible again once that many days have
         passed since it was last handled; 0 means never apply twice.
+
+        job_sig(job, questions): what the bot would now answer to the questions a form stopped on.
+        A form that stopped on questions is tried again exactly when that changes (you answered
+        one), however often it was tried before - and not when you answered some other form's
+        question, which used to use up its retries before its own answer arrived.
         """
         from .match import role_key
         now = time.time()
 
-        def blocks(v):
+        def blocks(v, own=False):
+            if v["status"] == "needs_answers" and v.get("questions") and str(v.get("sig") or "").startswith(("q:", AI_MISSED)):
+                if not own:
+                    return not reapply_days or now - v["ts"] < reapply_days * 86400
+                if v["sig"] == AI_MISSED:
+                    if v.get("misses", 1) < MAX_RETRIES:
+                        return False  # stopped only because the AI was busy: try again while it may be back
+                elif job_sig and v["sig"] != job_sig(job, v["questions"]):
+                    return False  # you answered one of its questions
+                return not reapply_days or now - v["ts"] < reapply_days * 86400
             if v["status"] == "error" and v.get("tries", 1) < 2:
                 return False  # errors get one retry on a later run
             if (v["status"] in ("needs_answers", "verification", "rejected") and sig and v.get("sig") != sig
@@ -113,7 +128,7 @@ class State:
             return not reapply_days or now - v["ts"] < reapply_days * 86400
 
         if job.key in self.jobs:
-            return blocks(self.jobs[job.key])
+            return blocks(self.jobs[job.key], own=True)
         role = role_key(job)
         return any(v.get("role") == role and blocks(v) for v in self.jobs.values())
 
@@ -125,9 +140,13 @@ class State:
         prev = self.jobs.get(job.key, {})
         if prev.get("status") not in (None, "attempting", "error") and status == "attempting":
             tries = 0  # a new weekly round starts
+        # runs in a row that this form stopped only because the AI did not reply (tries restarts with each round)
+        misses = prev.get("misses", 0) if status == "attempting" else (prev.get("misses", 0) + 1 if sig == AI_MISSED else 0)
         self.jobs[job.key] = {"status": status, "ts": int(time.time()), "role": role_key(job), "tries": tries,
                               "rounds": prev.get("rounds", 0) + (status == "submitted"), "sig": sig,
                               "title": job.title, "company": job.company, "url": job.url}
+        if misses:
+            self.jobs[job.key]["misses"] = misses
 
     def save(self):
         """Write the memory, merged with whatever another lane on this computer saved meanwhile."""

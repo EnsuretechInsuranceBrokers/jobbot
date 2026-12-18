@@ -17,7 +17,7 @@ def is_preview():
     return os.environ.get("GITHUB_EVENT_NAME") == "pull_request"
 
 
-FORM_ENGINE = 3  # bump when form filling improves: forms that stopped on a question are retried
+FORM_ENGINE = 4  # bump when form filling improves: forms that stopped on a question are retried
 
 
 def run(args):
@@ -61,11 +61,26 @@ def run(args):
     def fingerprint():
         # includes whether the AI is answering right now: a form that stopped while the AI was
         # down is tried again on the first run where it is back
-        return hashlib.sha256(json.dumps([profile.get("answers"), state.meta.get("learned_by_job"), llm.enabled, FORM_ENGINE], sort_keys=True,
+        return hashlib.sha256(json.dumps([profile.get("answers"), llm.enabled, FORM_ENGINE], sort_keys=True,
                                          default=str).encode()).hexdigest()[:16]
 
+    from .apply import rule_answer
+    from .state import AI_MISSED
+
+    def job_sig(job, questions):
+        # What the bot would answer now to the questions this form stopped on: a form waiting for
+        # you is tried again when one of ITS questions gets an answer, not when any answer changes.
+        jp = with_learned(profile, (state.meta.get("learned_by_job") or {}).get(job.key))
+        return "q:" + hashlib.sha256(json.dumps([[rule_answer(q, jp, job) for q in questions], FORM_ENGINE],
+                                                default=str).encode()).hexdigest()[:16]
+
+    def stop_sig(job, outcome):
+        if outcome.status != "needs_answers" or not outcome.unanswered:
+            return fingerprint()
+        return AI_MISSED if outcome.ai_missed else job_sig(job, list(outcome.unanswered)[:12])
+
     sig = fingerprint()
-    picks = select(crawl(cfg["sources"]), profile, cfg, lambda job: state.seen(job, reapply, sig))
+    picks = select(crawl(cfg["sources"]), profile, cfg, lambda job: state.seen(job, reapply, sig, job_sig))
     log(f"new matching jobs: {len(picks)}")
     from .insights import skills_gap
     gap = skills_gap(picks, profile)
@@ -164,7 +179,7 @@ def run(args):
             results.append((job, outcome, pdf, used_llm))
             completed += outcome.status in ("submitted", "dry_run_ok")
             if not dry:
-                state.record(job, outcome.status, fingerprint())
+                state.record(job, outcome.status, stop_sig(job, outcome))
                 if outcome.unanswered:  # so the dashboard can ask them later, even after newer runs
                     state.jobs[job.key]["questions"] = list(outcome.unanswered)[:12]
                 state.save()  # after every job, so a later crash loses nothing
