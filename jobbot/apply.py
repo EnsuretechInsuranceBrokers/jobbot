@@ -320,6 +320,11 @@ def rule_answer(label, profile, job=None):
                 return None
         # a list means "try these in order" - useful when sites word their options differently
         return [str(x) for x in answer] if isinstance(answer, list) else str(answer)
+    loose = profile.get("learned_loose")
+    if loose:
+        hit = loose.get(question_sig(label) or "")
+        if hit is not None:
+            return [str(x) for x in hit] if isinstance(hit, list) else str(hit)
     for n, (pattern, fn) in enumerate(BUILTIN):
         # Name, email and phone questions can be wordy ("Please enter your preferred Last Name/Surname
         # (only enter ...)"); the other built-ins only apply to short labels, where they cannot misfire.
@@ -494,6 +499,19 @@ SENSITIVE = re.compile(
 
 # "Are you located in the US or Canada?" answered "No" means the employer will not consider
 # the application; submitting it only adds noise for both sides.
+# A statement to accept ("I have read and understand ...", "Do you acknowledge that ...?") offered as
+# Yes/No or "I agree" options: answered like the consent checkbox it really is (apply.accept_consent).
+STATEMENT = re.compile(r"\bi (hereby )?(have read|understand|acknowledge|certify|confirm|agree|consent|attest|accept)\b|"
+                       r"\bby (submitting|checking|selecting|clicking|applying)\b|\bplease (read and )?(confirm|acknowledge|accept)\b|"
+                       r"\b(do|will) you (acknowledge|agree|consent|accept|understand)\b", re.I)
+# ... but never one that declares a fact about the person or commits to a place: those need the user's answer.
+NOT_CONSENT = re.compile(r"authori[sz]|sponsor|visa|citizen|nationality|criminal|convict|felony|disab|veteran|gender|"
+                         r"\brace\b|ethnic|religio|\bage\b|salary|compensation|relocat|on-?site|in[- ]office|hybrid|commut|"
+                         r"located|reside|\blive\b|years? of|degree|related to|relative|government|previously (worked|employed)|"
+                         # a fact about you, not something to accept: "... that you hold a licence", "I am over 18"
+                         r"\byou (are|were|have|hold|possess|own|can|meet|currently|will be)\b|\bi (am|was|have (?!read)|hold|possess|meet|own)\b", re.I)
+
+
 MUST_BE_THERE = re.compile(r"(are|will) you (be )?(currently |physically )?(located|based|resid\w+|living)\b|do you (currently )?(live|reside)\b", re.I)
 
 
@@ -501,13 +519,19 @@ def _memo_key(q):
     return norm(q["label"]) + "|" + "|".join(norm(o["text"]) for o in q.get("options") or [])
 
 
-def llm_answers(llm, questions, profile, job, memory=None):
+def llm_answers(llm, questions, profile, job, memory=None, status=None):
     """Answers from the model. Choices among fixed options are remembered between runs, so the
-    same question always gets the same answer (and costs no quota); essays are written fresh."""
+    same question always gets the same answer (and costs no quota); essays are written fresh.
+    status["missed"] is set when the model was needed but did not reply (busy, rate-limited, off):
+    such a form is tried again on a later run instead of waiting for an answer from you."""
     memory = memory if memory is not None else {}
+    status = status if status is not None else {}
     known = {q["jb"]: memory[_memo_key(q)] for q in questions if q.get("options") and _memo_key(q) in memory}
     questions = [q for q in questions if q["jb"] not in known]
-    if not (llm and llm.enabled and questions):
+    if not questions:
+        return known
+    if not (llm and llm.enabled):
+        status["missed"] = llm is not None
         return known
     facts = {k: v for k, v in profile.items() if k not in ("state_key", "smtp", "search")}
     listing = [{"id": q["jb"], "question": q["label"], **({"options": [o["text"] for o in q["options"]]} if q.get("options") else {})}
@@ -515,6 +539,7 @@ def llm_answers(llm, questions, profile, job, memory=None):
     reply = llm.ask(LLM_SYSTEM, f"CANDIDATE:\n{json.dumps(facts, default=str)}\n\nJOB: {job.title} at {job.company}\n"
                                 f"{job.description[:3000]}\n\nQUESTIONS:\n{json.dumps(listing)}", as_json=True)
     if not isinstance(reply, dict):
+        status["missed"] = True
         return known
     fresh = {k: str(v).strip() for k, v in reply.items() if isinstance(v, (str, int, float)) and str(v).strip()}
     for q in questions:
@@ -530,6 +555,7 @@ class FormFiller:
         self.cfg, self.llm = cfg, llm
         self.done, self.filled, self.llm_used = set(), 0, []
         self.ineligible = None  # the question whose truthful answer rules the candidate out
+        self.ai_missed = False  # a question was left open only because the AI did not reply
 
     def loc(self, jb):
         return self.page.locator(f'[data-jb="{jb}"]')
@@ -684,7 +710,7 @@ class FormFiller:
         if a:
             return False
         if (f["required"] and self.cfg.get("accept_consent", True) and f["kind"] in ("select", "radio", "checkboxes", "combobox", "buttons")
-                and POLICY.search(f["label"])):
+                and (POLICY.search(f["label"]) or (STATEMENT.search(f["label"]) and not NOT_CONSENT.search(f["label"])))):
             return self.put(f, "consent")
         return False
 
@@ -726,8 +752,10 @@ class FormFiller:
         if open_fields and self.cfg.get("llm_answer_questions", True):
             askable = {f["jb"]: f for f in open_fields
                        if f["kind"] != "file" and f["label"] and not SENSITIVE.search(f["label"])}
-            for jb, a in llm_answers(self.llm, list(askable.values()), self.profile, self.job,
-                                     self.cfg.get("memory")).items():
+            asked = {}
+            replies = llm_answers(self.llm, list(askable.values()), self.profile, self.job, self.cfg.get("memory"), asked)
+            self.ai_missed = bool(asked.get("missed"))
+            for jb, a in replies.items():
                 f = askable.get(jb)
                 if f and not f.get("options") and not grounded(a, self.profile, self.job, max_len=1500, letter=True):
                     detail(f"model answer rejected (not grounded in the profile): '{f['label'][:50]}'")
@@ -837,7 +865,9 @@ def _apply(context, job, profile, resume_pdf, cfg, llm, dry_run, url, cover, sho
         if filler.ineligible and cfg.get("skip_if_ineligible", True):
             return Outcome("ineligible", filler.ineligible, llm_answers=filler.llm_used)
         if unanswered:
-            return Outcome("needs_answers", "required questions the profile cannot answer", unanswered, filler.llm_used)
+            return Outcome("needs_answers", "required questions the profile cannot answer"
+                           + (" (the AI was not answering; tried again next run)" if filler.ai_missed else ""),
+                           unanswered, filler.llm_used, ai_missed=filler.ai_missed)
         if _captcha(page):
             return Outcome("captcha", "form shows a CAPTCHA", llm_answers=filler.llm_used)
         submit = page.get_by_role("button", name=re.compile(r"submit|send application|^apply( now)?$", re.I))
@@ -975,13 +1005,40 @@ def label_key(label):
     return re.sub(r"\s+", " ", (label or "")).strip().rstrip("*").strip()[:300]
 
 
+# Words that do not change what a question asks: "Are you legally authorized to work in the United
+# States?" and "Authorized to work in the United States" are the same question. Negations, places,
+# numbers and every other word still count, so "... in Canada" or "... not ..." stays a different one.
+FILLER = set("""a an the you your yours are is am be been being was were do does did have has had to of in into for
+on at and or this that these those will would could should can may please currently legally kindly with any if
+we our us it its as by what which who whom how there here so also just still i me my""".split())
+
+
+def _stem(w):
+    for suffix in ("ing", "ed", "es", "s"):
+        if len(w) > len(suffix) + 2 and w.endswith(suffix):
+            return w[:-len(suffix)]
+    return w
+
+
+def question_sig(label):
+    """The content words of a question, order-free: how an answer you gave once is found again when
+    another company words the same question slightly differently. None for one-word labels."""
+    words = sorted({_stem(w) for w in norm(label_key(label)).split() if w not in FILLER})
+    return " ".join(words) if len(words) >= 2 else None
+
+
 def with_learned(profile, learned):
-    """The profile plus answers the user typed once for an exact question (state.meta["learned"]).
-    The user's own `answers:` patterns come first and always win."""
+    """The profile plus answers the user typed once for a question (state.meta["learned"], or one
+    job's own). Matched exactly first, then by question_sig. The user's own `answers:` patterns come
+    first and always win."""
     if not learned:
         return profile
     answers = dict(profile.get("answers") or {})
+    loose = dict(profile.get("learned_loose") or {})
     for label, value in learned.items():
         pattern = r"^\s*" + re.escape(label) + r"\s*\*?\s*$"
         answers.setdefault(pattern, value)
-    return dict(profile, answers=answers)
+        sig = question_sig(label)
+        if sig:
+            loose[sig] = value  # applied later = more specific (one job's answer beats the general one)
+    return dict(profile, answers=answers, learned_loose=loose)
